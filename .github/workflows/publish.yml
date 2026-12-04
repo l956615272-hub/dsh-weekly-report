@@ -54,17 +54,25 @@ jobs:
           npm publish --access public
           # `npm publish` can exit 0 without the version landing (staged
           # publishes, registry lag). Verify, so a silent no-op turns red.
-          for attempt in 1 2 3 4 5 6; do
+          # npm answers "Your package is being processed and may take a few
+          # minutes to become available" and the version only appears once that
+          # finishes. v0.1.9 landed at ~2 minutes; the old 6x10s window gave up
+          # first and turned a successful publish red. Allow 5 minutes.
+          for attempt in $(seq 1 20); do
             if npm view "dsh-weekly-report@$VERSION" version >/dev/null 2>&1; then
               echo "verified dsh-weekly-report@$VERSION on npm"
               exit 0
             fi
-            sleep 10
+            echo "not visible yet (attempt $attempt/20), retrying in 15s"
+            sleep 15
           done
           echo "publish did not land for dsh-weekly-report@$VERSION" >&2
           exit 1
+      # Runs even when the publish step above failed: the version can still be
+      # on npm (or land a moment later), and a release without notes is worse
+      # than a red job that still documented what changed.
       - name: Create GitHub release
-        if: startsWith(github.ref, 'refs/tags/')
+        if: always() && startsWith(github.ref, 'refs/tags/')
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
