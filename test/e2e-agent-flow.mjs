@@ -36,11 +36,22 @@ const dataHome = join(root, 'home');
 const workdir = join(root, 'work');
 mkdirSync(workdir, { recursive: true });
 
+// Stands in for the browser-session cookie DSH hands the panel. Only the
+// script's own fetches carry it; save-report.mjs runs without it.
+const BROWSER_COOKIE = 'dsh-auth-e2e=1';
+const asBrowser = { cookie: BROWSER_COOKIE };
+
 const routes = [];
+// Filled in once the throwaway listener is bound; the plugin caches it so
+// save-report.mjs can work without an explicit --url, exactly like the host.
+let listenerOrigin = '';
 apply({
   logger: { info() {}, warn() {} },
   effect: (fn) => { fn(); return () => {}; },
-  webServer: { register: (route) => { routes.push(route); return () => {}; } }
+  webServer: {
+    register: (route) => { routes.push(route); return () => {}; },
+    getOrigin: () => listenerOrigin
+  }
 }, { homes: [dshHome], dataHome });
 
 const server = http.createServer((req, res) => {
@@ -51,10 +62,24 @@ const server = http.createServer((req, res) => {
     res.end('{"ok":false}');
     return;
   }
+  // Enforce the route policy like the real host does. A route without `auth`
+  // needs the browser-session cookie; here the "browser" is this script's own
+  // fetches, which carry BROWSER_COOKIE. The save script has no such cookie,
+  // so it must get through on the plugin's token instead — that is the point.
+  const policy = typeof route.auth === 'function' ? route.auth(req) : (route.auth ?? 'required');
+  if (policy !== 'anonymous' && !String(req.headers.cookie || '').includes(BROWSER_COOKIE)) {
+    res.writeHead(401, { 'content-type': 'text/plain' });
+    res.end('unauthorized');
+    return;
+  }
   route.handler(req, res);
 });
 await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
 const origin = 'http://127.0.0.1:' + server.address().port;
+listenerOrigin = origin;
+// getOrigin() only answers once the port is bound, so the plugin retries and
+// writes endpoint.json a moment later.
+await new Promise((resolve) => setTimeout(resolve, 400));
 
 let failures = 0;
 const check = (label, condition, detail) => {
@@ -63,14 +88,14 @@ const check = (label, condition, detail) => {
 };
 
 try {
-  const catalog = await (await fetch(origin + '/dsh-weekly-report/sessions?from=' + from + '&to=' + to)).json();
+  const catalog = await (await fetch(origin + '/dsh-weekly-report/sessions?from=' + from + '&to=' + to, { headers: asBrowser })).json();
   check('catalog', catalog.ok === true && catalog.data.total > 0, catalog.data.total + ' sessions in window');
   const ids = catalog.data.groups.flatMap((group) => group.entries).slice(0, limit).map((entry) => entry.sessionId);
   check('picked sessions', ids.length > 0, ids.length + ' ids');
 
   const prompt = await (await fetch(origin + '/dsh-weekly-report/prompt', {
     method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    headers: Object.assign({ 'content-type': 'application/json' }, asBrowser),
     body: JSON.stringify({
       from,
       to,
@@ -94,11 +119,16 @@ try {
 
   const reportFile = join(workdir, '.dsh-weekly-report', 'report.md');
   writeFileSync(reportFile, '# 本周周报\n\n- 端到端验证\n');
+  const cachedEndpoint = join(dataHome, 'dsh-weekly-report', 'endpoint.json');
+  check('listener origin cached', existsSync(cachedEndpoint), cachedEndpoint);
+  // No --url on purpose: this is the desktop path, where the page origin is
+  // dsh-app://app and only the cached http listener origin can be fetched.
   const saved = await run('node "' + resolve(here, 'scripts/save-report.mjs') + '" --name "' + prompt.data.reportName +
-    '" --file "' + reportFile + '" --url "' + origin + '"');
+    '" --file "' + reportFile + '"', { env: Object.assign({}, process.env, { DSH_HOME: dataHome }) });
   const savedPath = join(dataHome, 'dsh-weekly-report', 'reports', prompt.data.reportName);
   check('save-report wrote the library', existsSync(savedPath), saved.stdout.trim());
   check('saved content', existsSync(savedPath) && readFileSync(savedPath, 'utf8').includes('端到端验证'));
+  check('prompt never carries the page origin', !prompt.data.prompt.includes('dsh-app:'));
 } catch (error) {
   check('flow', false, (error && error.message) || String(error));
 } finally {

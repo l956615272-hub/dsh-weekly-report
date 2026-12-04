@@ -58,8 +58,21 @@ node scripts/collect.mjs git --workspace /path/to/workspace --from 2026-10-08 --
   --author "你的名字" --author "you@example.com" --out .dsh-weekly-report/git.md
 
 # 把报告存进报告库（需要 DSH 正在运行）
+node scripts/save-report.mjs --name 2026-W41.md --file report.md
+
+# 也可以显式指定宿主地址（宿主监听在哪个端口就写哪个）
 node scripts/save-report.mjs --name 2026-W41.md --file report.md --url http://127.0.0.1:19387
 ```
+
+不传 `--url` 时，脚本会读插件缓存的宿主地址 `<DSH home>/dsh-weekly-report/endpoint.json`，再退到环境变量 `DSH_WEEKLY_REPORT_URL`。
+
+### 保存脚本为什么需要令牌
+
+DSH 的 Web 路由默认要浏览器会话 Cookie（`auth: 'required'`），而 `save-report.mjs` 是独立的 node 进程，天生没有那个 Cookie——按老办法 POST 一定被宿主回 `401 unauthorized`。插件因此在宿主里生成一枚只属于自己的令牌：`<DSH home>/dsh-weekly-report/token`（权限 0600，32 字节随机数）。`/dsh-weekly-report/reports` 路由拿到带这枚令牌的 `POST` 才按 `anonymous` 放行，读请求和面板自己的写入仍然走浏览器鉴权。脚本会自动读取并带上 `x-dsh-weekly-report-token` 头，正常使用无需关心。
+
+令牌是给本机 `node` 脚本用的，不要外传；它只对本机的周报写入生效，删掉后重新打开一次周报面板即可重建。报 401 时输出会直接说明「令牌缺失或不匹配」，不再是被 `JSON.parse` 掩盖的 `Unexpected token 'u'`。
+
+> 只接受 `http` / `https` 地址。桌面版页面的 origin 是 `dsh-app://app`，node 的 `fetch` 无法访问这个自定义协议，所以插件不会把页面 origin 写进保存命令；显式传了不可 fetch 的地址时脚本会直接报错并提示改成 `--url http://127.0.0.1:<port>`。
 
 ## 开发
 

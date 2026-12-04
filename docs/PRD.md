@@ -41,6 +41,7 @@ DSH 里每天产生大量会话，但"这些会话里我干了什么"没有沉�
 | D6 | fork/resume 产生的**副本合并到父会话** |
 | D7 | 不做 token 预估、不做预算控制 |
 | D8 | 插件 UI 只做中文 |
+| D9 | 保存链路鉴权：DSH Web 路由默认 `auth: 'required'`（要浏览器 Cookie），独立 node 脚本拿不到。插件在宿主里生成 0600 令牌 `dsh-weekly-report/token`，`/reports` 仅对「带对令牌的 `POST`」返回 `anonymous`；读请求与面板写入仍走 Cookie。脚本遇非 JSON 响应逐字回报状态与正文，不再用 `JSON.parse` 掩盖真实的 401 |
 
 ---
 
@@ -171,11 +172,13 @@ dsh-weekly-report/
 | `lib/core/sessions.js` | 会话清单、会话标题读取、`origin:"subagent"` 与归档会话排除、`parentSession` fork 合并、窗口内回合提取 |
 | `lib/core/workspaces.js` | `workspace.json` → cwd 映射、`global.archivedSessionIds` 归档集合 |
 | `lib/core/git.js` | 仓库发现、提交采集、`--since-as-filter` 修复、作者/分支/merge 过滤 |
-| `lib/core/prompt.js` | 提示词与证据命令构建（时间边界精确到毫秒，带本地时区偏移） |
+| `lib/core/prompt.js` | 提示词与证据命令构建（时间边界精确到毫秒，带本地时区偏移；保存命令只接受 http(s) origin） |
+| `lib/core/origin.js` | 宿主监听地址的规范化与磁盘缓存（`dsh-weekly-report/endpoint.json`），供保存脚本兜底 |
+| `lib/core/token.js` | 保存脚本令牌：`dsh-weekly-report/token`（0600、32 字节随机）的读写与常量时间比较；`reportsPolicy` 只对「带对令牌的 POST」返回 `anonymous` |
 | `lib/core/reports.js` | 报告与样例库的落盘、命名（`2026-W41.md`）、防覆盖、防目录穿越 |
 | `lib/index.js` | 宿主路由：`/health` `/workspaces` `/repos` `/sessions` `/prompt` `/reports` `/samples` `/dispatch` |
 | `lib/client.js` | 设置页「周报生成」面板：会话选择、git 选项、样例、提示词预览、发送跳转、报告库 |
 | `scripts/collect.mjs` | 给模型的只读证据采集脚本（sessions / git） |
-| `scripts/save-report.mjs` | 把报告 POST 给插件（宿主写入，不受会话沙箱限制） |
+| `scripts/save-report.mjs` | 把报告 POST 给插件（宿主写入，不受会话沙箱限制）；地址顺序 `--url` → `DSH_WEEKLY_REPORT_URL` → 缓存的 `endpoint.json`；带 `x-dsh-weekly-report-token` 头，非 JSON 响应逐字回报 |
 
-测试：`node --test test/*.test.mjs`（18 个用例，覆盖解码、筛选、合并、git 过滤、路由、提示词、落盘、面板渲染）。
+测试：`node --test test/*.test.mjs`（47 个用例，覆盖解码、筛选、合并、git 过滤、路由、提示词、落盘、origin 规范化与缓存、保存令牌与 401 提示、面板渲染）。

@@ -7,6 +7,7 @@ import { Readable } from 'node:stream';
 import zlib from 'node:zlib';
 
 import { apply as hostApply, inject as hostInject, BASE } from '../lib/index.js';
+import { readToken } from '../lib/core/token.js';
 
 function writeSession(filePath, lines) {
   const frames = lines.map((line) => zlib.zstdCompressSync(Buffer.from(line + '\n', 'utf8')));
@@ -65,12 +66,12 @@ function request(handler, url, options = {}) {
   });
 }
 
-function mount(home) {
+function mount(home, server = {}) {
   const routes = [];
   const ctx = {
     logger: { info() {}, warn() {} },
     effect: (fn) => { const disposer = fn(); return () => { if (typeof disposer === 'function') disposer(); }; },
-    webServer: { register: (route) => { routes.push(route); return () => {}; } },
+    webServer: Object.assign({ register: (route) => { routes.push(route); return () => {}; } }, server),
     sessionController: {
       calls: [],
       async create(request) {
@@ -298,6 +299,85 @@ test('archived sessions stay out of the catalog unless explicitly requested', as
     });
     assert.equal(prompt.status, 200);
     assert.match(prompt.body.data.commands[0].text, /--archived/);
+  } finally {
+    rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+test('the save command carries the listener origin, never the page origin', async () => {
+  const f = fixture();
+  try {
+    // The desktop shell serves the panel from dsh-app://app, which node's fetch
+    // cannot reach. The prompt must carry the host listener origin instead.
+    const { route } = mount(f.home, { getOrigin: () => 'http://127.0.0.1:52398' });
+    const response = await request(route(BASE + '/prompt').handler, BASE + '/prompt', {
+      method: 'POST',
+      body: { from: FROM, to: TO, sessionIds: ['session-one'], origin: 'dsh-app://app' }
+    });
+    assert.equal(response.status, 200);
+    assert.match(response.body.data.prompt, /--url "http:\/\/127\.0\.0\.1:52398"/);
+    assert.doesNotMatch(response.body.data.prompt, /dsh-app:/);
+    // Cached too, so scripts/save-report.mjs can save without --url.
+    const cached = JSON.parse(readFileSync(join(f.home, 'dsh-weekly-report', 'endpoint.json'), 'utf8'));
+    assert.equal(cached.origin, 'http://127.0.0.1:52398');
+  } finally {
+    rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+test('a page origin never leaks into the save command', async () => {
+  const f = fixture();
+  try {
+    const { route } = mount(f.home);
+    const response = await request(route(BASE + '/prompt').handler, BASE + '/prompt', {
+      method: 'POST',
+      body: { from: FROM, to: TO, sessionIds: ['session-one'], origin: 'dsh-app://app' }
+    });
+    assert.equal(response.status, 200);
+    assert.doesNotMatch(response.body.data.prompt, /dsh-app:/);
+    // The command itself carries no --url; the note only explains how to pass one.
+    assert.doesNotMatch(response.body.data.prompt, /save-report\.mjs"[^\n]*--url/);
+    assert.match(response.body.data.prompt, /endpoint\.json/);
+  } finally {
+    rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+test('a half-open window is resolved once and never rendered as NaN', async () => {
+  const f = fixture();
+  try {
+    const { route } = mount(f.home);
+    // No `to`: the catalog falls back to "now", and that same resolved window
+    // must be what the prompt, the report name and the commands carry.
+    const response = await request(route(BASE + '/prompt').handler, BASE + '/prompt', {
+      method: 'POST',
+      body: { from: FROM, reportType: 'weekly', sessionIds: ['session-one'] }
+    });
+    assert.equal(response.status, 200);
+    assert.doesNotMatch(response.body.data.prompt, /NaN/);
+    assert.doesNotMatch(response.body.data.commands[0].text, /NaN/);
+    assert.equal(response.body.data.reportName, '2026-W41.md');
+  } finally {
+    rmSync(f.root, { recursive: true, force: true });
+  }
+});
+
+test('report route: the save script token is what unlocks the library', async () => {
+  const f = fixture();
+  try {
+    const { route } = mount(f.home);
+    const reports = route(BASE + '/reports');
+    // The host minted a token for the CLI when it registered the route.
+    const token = readToken(f.home);
+    assert.match(token, /^[A-Za-z0-9_-]{32,}$/);
+    assert.equal(reports.auth({ method: 'POST', headers: { 'x-dsh-weekly-report-token': token } }), 'anonymous');
+    // A reading request, or one without the token, still needs the browser cookie.
+    assert.equal(reports.auth({ method: 'GET', headers: { 'x-dsh-weekly-report-token': token } }), 'required');
+    assert.equal(reports.auth({ method: 'POST', headers: { 'x-dsh-weekly-report-token': 'wrong-token-value-that-is-long' } }), 'required');
+    assert.equal(reports.auth({ method: 'POST', headers: {} }), 'required');
+    // Every other route keeps the host default.
+    assert.equal(route(BASE + '/samples').auth, undefined);
+    assert.equal(route(BASE + '/health').auth, undefined);
   } finally {
     rmSync(f.root, { recursive: true, force: true });
   }

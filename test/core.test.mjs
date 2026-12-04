@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { execFile, execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import zlib from 'node:zlib';
@@ -10,6 +12,8 @@ import { decodeFrames, frameSizeAt, splitFrames } from '../lib/core/zstd.js';
 import { classifySession, buildCatalog, lastEventTime, readHeader, readProjectedTitle, readSessionWindow } from '../lib/core/sessions.js';
 import { buildWorkspaceIndex, readArchivedSessionIds, readWorkspaces } from '../lib/core/workspaces.js';
 import { collectCommits, discoverRepos } from '../lib/core/git.js';
+import { endpointFile, normalizeOrigin, readEndpoint, writeEndpoint } from '../lib/core/origin.js';
+import { TOKEN_HEADER, ensureToken, headerValue, readToken, reportsPolicy, tokenFile, tokenMatches } from '../lib/core/token.js';
 
 const DAY = 24 * 60 * 60 * 1000;
 
@@ -330,4 +334,160 @@ test('catalog: a registry without a global block keeps every session', async () 
     assert.deepEqual(catalog.entries.map((entry) => entry.sessionId), ['session-aaa']);
     assert.equal(catalog.entries[0].archived, false);
   });
+});
+test('origin: only http(s) survives, the desktop page origin never does', () => {
+  assert.equal(normalizeOrigin('http://127.0.0.1:52398'), 'http://127.0.0.1:52398');
+  assert.equal(normalizeOrigin('https://example.com/dsh/'), 'https://example.com');
+  // The desktop shell serves the panel from this scheme; node's fetch rejects it.
+  assert.equal(normalizeOrigin('dsh-app://app'), '');
+  assert.equal(normalizeOrigin('file:///tmp'), '');
+  assert.equal(normalizeOrigin('127.0.0.1:52398'), '');
+  assert.equal(normalizeOrigin(''), '');
+  assert.equal(normalizeOrigin(null), '');
+});
+
+test('origin: the cached endpoint round-trips and ignores junk', () => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-weekly-report-origin-'));
+  try {
+    const home = join(root, 'home');
+    assert.equal(readEndpoint(home), '');
+    assert.equal(writeEndpoint(home, 'dsh-app://app'), '');
+    assert.equal(readEndpoint(home), '');
+    assert.equal(writeEndpoint(home, 'http://127.0.0.1:52398'), 'http://127.0.0.1:52398');
+    assert.equal(readEndpoint(home), 'http://127.0.0.1:52398');
+    writeFileSync(endpointFile(home), 'not json');
+    assert.equal(readEndpoint(home), '');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('save-report: an unfetchable origin is named, not swallowed', () => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-weekly-report-save-'));
+  try {
+    const home = join(root, 'home');
+    mkdirSync(join(home, 'sessions'), { recursive: true });
+    const file = join(root, 'report.md');
+    writeFileSync(file, '# 周报\n- 内容\n');
+    const run = (args) => {
+      try {
+        execFileSync(process.execPath, [resolve('scripts/save-report.mjs'), '--name', 'x.md', '--file', file].concat(args), {
+          env: Object.assign({}, process.env, { DSH_HOME: home, DSH_WEEKLY_REPORT_URL: '' }), encoding: 'utf8', stdio: 'pipe'
+        });
+      } catch (error) {
+        return error;
+      }
+      return null;
+    };
+
+    // A page origin cannot be fetched by node: say which address was refused.
+    const page = run(['--url', 'dsh-app://app']);
+    assert.ok(page, 'save-report must fail on an unfetchable origin');
+    assert.equal(page.status, 1);
+    assert.match(page.stderr, /地址 dsh-app:\/\/app（来自 --url）不是 http\(s\) 地址/);
+    assert.match(page.stderr, /http:\/\/127\.0\.0\.1:<port>/);
+
+    // No --url and no cache: ask for a real host address, do not guess one.
+    const missing = run([]);
+    assert.ok(missing);
+    assert.equal(missing.status, 1);
+    assert.match(missing.stderr, /找不到可用的宿主地址/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('save-report: a host that refuses the write is reported as 401 body', async () => {
+  // Reproduce the original bug: the host answered plain text 'unauthorized'
+  // and JSON.parse turned it into "Unexpected token 'u'". The stub host lives in
+  // this process, so the script must run async — execFileSync would block the
+  // event loop and the server could never answer.
+  const root = mkdtempSync(join(tmpdir(), 'dsh-weekly-report-save401-'));
+  const seen = [];
+  const server = createServer((req, res) => {
+    seen.push({ method: req.method, headers: req.headers });
+    req.resume();
+    res.writeHead(401, { 'content-type': 'text/plain' });
+    res.end('unauthorized');
+  });
+  try {
+    await new Promise((done) => server.listen(0, '127.0.0.1', done));
+    const home = join(root, 'home');
+    mkdirSync(join(home, 'sessions'), { recursive: true });
+    const file = join(root, 'report.md');
+    writeFileSync(file, '# 周报\n- 内容\n');
+    const failure = await new Promise((done) => {
+      execFile(process.execPath, [resolve('scripts/save-report.mjs'), '--name', 'x.md', '--file', file,
+        '--url', 'http://127.0.0.1:' + server.address().port], {
+        env: Object.assign({}, process.env, { DSH_HOME: home, DSH_WEEKLY_REPORT_URL: '' })
+      }, (error, stdout, stderr) => done({ error, stdout, stderr }));
+    });
+    assert.ok(failure.error, 'a 401 must fail the save');
+    assert.equal(failure.error.code, 1);
+    assert.match(failure.stderr, /HTTP 401 unauthorized/);
+    assert.match(failure.stderr, /令牌缺失或不匹配/);
+    assert.doesNotMatch(failure.stderr, /Unexpected token/);
+    // The script sends the token header; without one it is simply omitted.
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0].method, 'POST');
+    assert.equal(seen[0].headers['content-type'], 'application/json');
+  } finally {
+    await new Promise((done) => server.close(done));
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('token: one per home, unguessable, and stable across calls', () => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-weekly-report-token-'));
+  try {
+    const home = join(root, 'home');
+    mkdirSync(home, { recursive: true });
+    assert.equal(readToken(home), '');
+    const first = ensureToken(home);
+    assert.match(first, /^[A-Za-z0-9_-]{32,}$/);
+    assert.equal(readToken(home), first);
+    assert.equal(ensureToken(home), first);
+    assert.equal(readFileSync(tokenFile(home), 'utf8').trim(), first);
+    // 0600: only the owning user may read the credential.
+    assert.equal(statSync(tokenFile(home)).mode & 0o777, 0o600);
+    // A corrupt file is not a credential.
+    writeFileSync(tokenFile(home), 'short');
+    assert.equal(readToken(home), '');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('token: comparison rejects everything but the exact stored value', () => {
+  const token = 'A'.repeat(43);
+  assert.equal(tokenMatches(token, token), true);
+  assert.equal(tokenMatches('A'.repeat(42) + 'B', token), false);
+  assert.equal(tokenMatches('', token), false);
+  assert.equal(tokenMatches(token, ''), false);
+  assert.equal(tokenMatches(null, token), false);
+  assert.equal(tokenMatches('short', 'short'), false);
+});
+
+test('token: header lookup works for node headers and Fetch Headers', () => {
+  assert.equal(headerValue({ 'x-dsh-weekly-report-token': 'abc' }, TOKEN_HEADER), 'abc');
+  assert.equal(headerValue({ 'X-Dsh-Weekly-Report-Token': 'abc' }, TOKEN_HEADER), 'abc');
+  assert.equal(headerValue({ 'x-dsh-weekly-report-token': ['abc'] }, TOKEN_HEADER), 'abc');
+  assert.equal(headerValue(new Headers({ 'x-dsh-weekly-report-token': 'abc' }), TOKEN_HEADER), 'abc');
+  assert.equal(headerValue(undefined, TOKEN_HEADER), '');
+  assert.equal(headerValue({}, TOKEN_HEADER), '');
+});
+
+test('token: only a writing request that presents the token is let through', () => {
+  const token = 'B'.repeat(43);
+  const policy = reportsPolicy(token);
+  const signed = { method: 'POST', headers: { [TOKEN_HEADER]: token } };
+  assert.equal(policy(signed), 'anonymous');
+  // Reads stay on the browser cookie even with a valid token.
+  assert.equal(policy({ method: 'GET', headers: { [TOKEN_HEADER]: token } }), 'required');
+  assert.equal(policy({ method: 'POST', headers: { [TOKEN_HEADER]: 'B'.repeat(42) + 'C' } }), 'required');
+  assert.equal(policy({ method: 'POST', headers: {} }), 'required');
+  // No token on disk means no anonymous path at all.
+  assert.equal(reportsPolicy('')(signed), 'required');
+  assert.equal(reportsPolicy(undefined)(signed), 'required');
+  assert.equal(policy(null), 'required');
 });

@@ -3,6 +3,33 @@
 本文件用于生成 GitHub Release 说明：打 tag 时 `publish.yml` 取 `## <version>` 到下一个 `## ` 之间的内容作为该版本的发布说明。
 This file feeds the GitHub Release notes: on a tag push, `publish.yml` uses everything between `## <version>` and the next `## ` heading.
 
+## 0.1.9
+
+### 中文
+
+**修复**
+- 修复「报告存不进报告库」：`save-report.mjs` 是独立 node 进程，没有 DSH 的浏览器会话 Cookie，而插件路由默认 `auth: 'required'`，于是保存脚本的 `POST /dsh-weekly-report/reports` 必然被宿主拒绝（`401 unauthorized`），面板底部的报告库永远收不到新报告。现在宿主会为保存脚本生成一枚本机令牌 `<DSH home>/dsh-weekly-report/token`（32 字节随机数，权限 0600），`/reports` 只对**带对令牌的 POST**按 `anonymous` 放行；面板自己的读写仍然走浏览器鉴权，令牌不外泄也就没有额外暴露面。
+- 修复被掩盖的报错：脚本原来对任何响应都调 `response.json()`，宿主返回的纯文本 `unauthorized` 会被解析成 `Unexpected token 'u', "unauthorized" is not valid JSON`，真正原因（401 鉴权失败）被吃掉。现在先 `text()` 再尝试解析，非 JSON 响应按 `HTTP 401 unauthorized` 原样报出，并附一句「令牌缺失或不匹配，重新打开一次周报面板让它重建令牌」；`403` 也会单独说明。
+- 修复宿主地址解析：以前不可 fetch 的地址（例如桌面页面的 `dsh-app://app`）会被静默忽略并悄悄退回缓存地址，也可能去读别的 DSH home 的 `endpoint.json`（令牌与地址不同源）。现在显式传入非 `http(s)` 地址直接报错并提示改用 `--url http://127.0.0.1:<port>`，无地址可用时明确要求指定地址或先打开面板缓存，且只认主 home 的缓存。
+
+**测试**
+- 新增令牌单元测试（生成、复用、0600 权限、损坏文件、常量时间比较、header 大小写）与路由策略测试（带令牌 POST 放行、GET 仍需 Cookie、错令牌 / 无令牌拒绝、其余路由不受影响）。
+- 新增保存脚本集成测试：起一个真实 HTTP 服务模拟宿主返回 `401 unauthorized`，断言输出可读且不含 `Unexpected token`；e2e 流程里的临时宿主现在也按 `auth` 真正拦截，保存链路走的是和线上一致的鉴权路径。
+
+**完整更新日志**：https://github.com/l956615272-hub/dsh-weekly-report/compare/v0.1.8...v0.1.9
+
+### English
+
+**Fixed**
+- Reports could not be saved at all. `save-report.mjs` is a plain `node` process with no DSH browser-session cookie, while plugin routes default to `auth: 'required'`, so its `POST /dsh-weekly-report/reports` was always rejected with `401 unauthorized` and the report library never received anything. The host now mints a local token for the script at `<DSH home>/dsh-weekly-report/token` (32 random bytes, mode 0600) and `/reports` answers `anonymous` for a POST that presents it. The panel's own reads and writes still require the cookie, so the token widens nothing beyond that one write path.
+- The real error was hidden. The script called `response.json()` on every response, so the host's plain-text `unauthorized` surfaced as `Unexpected token 'u', "unauthorized" is not valid JSON` instead of a 401. It now reads `text()` first and attempts to parse, reporting a non-JSON body verbatim as `HTTP 401 unauthorized` plus a hint to reopen the panel so the token is rebuilt; `403` gets its own message.
+- Host address resolution was too forgiving. An unfetchable origin such as the desktop page's `dsh-app://app` was silently dropped in favour of the cached endpoint, and another DSH home's `endpoint.json` could supply an address that does not match this home's token. An explicit non-`http(s)` address now fails loudly with a `--url http://127.0.0.1:<port>` hint, a missing address asks for one, and only the primary home's cache is used.
+
+**Tests**
+- New token unit tests (generation, reuse, 0600 mode, corrupt file, constant-time comparison, header casing) and route-policy tests (token POST allowed, GET still needs the cookie, wrong or missing token rejected, other routes untouched).
+- New save-script integration test that runs a real HTTP server answering `401 unauthorized` and asserts the output is readable and free of `Unexpected token`; the e2e throwaway host now enforces `auth` too, so the flow exercises the same guard as production.
+
+**Full changelog**: https://github.com/l956615272-hub/dsh-weekly-report/compare/v0.1.8...v0.1.9
 ## 0.1.8
 
 ### 中文
