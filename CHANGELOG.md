@@ -3,6 +3,24 @@
 本文件用于生成 GitHub Release 说明：打 tag 时 `publish.yml` 取 `## <version>` 到下一个 `## ` 之间的内容作为该版本的发布说明。
 This file feeds the GitHub Release notes: on a tag push, `publish.yml` uses everything between `## <version>` and the next `## ` heading.
 
+## 0.1.10
+
+### 中文
+
+**修复**
+- 适配 DSH 0.4 的 workspace v3 存储：`workspace.json` 的 `tables.workspaces` 不再有 `path`，目录移到了 `tables.environments[defaultEnvironmentId].resources`（第一个 `kind: 'dir'` 是主目录）。`lib/core/workspaces.js` 的 `readWorkspaces` 现在优先读默认环境的主目录，找不到时回退旧的 `record.path`。不改会在 0.4 上读不到任何工作区（工作区列表为空、按目录分组失效）。
+
+**测试**
+- 新增 workspace v3 读取回归测试（默认环境主目录解析 + 缺环境时跳过）。
+
+### English
+
+**Fixed**
+- Adapted to the DSH 0.4 workspace v3 store: `tables.workspaces` no longer carries `path`; the directory now lives in `tables.environments[defaultEnvironmentId].resources` (the first `kind: 'dir'` is the main directory). `readWorkspaces` in `lib/core/workspaces.js` now reads that default-environment directory first and falls back to the legacy `record.path`. Without this, DSH 0.4 returns an empty workspace list and the per-directory grouping breaks.
+
+**Tests**
+- Added a workspace v3 regression test (default-environment directory resolution and skipping when the environment is missing).
+
 ## 0.1.9
 
 ### 中文

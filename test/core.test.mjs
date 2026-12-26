@@ -213,6 +213,31 @@ test('workspaces: registry is read and sessions map back by cwd', async () => {
   });
 });
 
+test('workspaces: v3 registry resolves the default environment main directory', async () => {
+  await withTempHome(({ home, workspacePath }) => {
+    writeFileSync(join(home, 'storages', 'workspace.json'), JSON.stringify({
+      unit: { name: 'workspace', version: 3 },
+      global: { archivedSessionIds: [] },
+      tables: {
+        workspaces: {
+          'ws-1': { title: 'Demo 工作区', defaultEnvironmentId: 'env-1', sessionIds: [] }
+        },
+        environments: {
+          'env-1': { resources: [{ kind: 'dir', path: workspacePath }, { kind: 'dir', path: '/extra' }] }
+        }
+      }
+    }));
+    assert.equal(readWorkspaces(home)[0].path, workspacePath);
+    assert.equal(buildWorkspaceIndex(home).lookup(workspacePath, null).title, 'Demo 工作区');
+
+    writeFileSync(join(home, 'storages', 'workspace.json'), JSON.stringify({
+      unit: { name: 'workspace', version: 3 },
+      tables: { workspaces: { 'ws-1': { title: 'Empty', sessionIds: [] } }, environments: {} }
+    }));
+    assert.deepEqual(readWorkspaces(home), []);
+  });
+});
+
 test('git: discovers repositories and filters by author and date', async () => {
   const root = mkdtempSync(join(tmpdir(), 'dsh-weekly-report-git-'));
   try {
